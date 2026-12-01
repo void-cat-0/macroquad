@@ -575,12 +575,26 @@ impl PipelinesStorage {
     }
 }
 
+/// Work the batcher handed to the GPU driver, counted as it flushes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawCounters {
+    /// Draw calls issued.
+    pub draw_calls: u32,
+    /// Vertices uploaded.
+    pub vertices: u32,
+    /// Indices uploaded.
+    pub indices: u32,
+    /// Render passes begun (the screen or an offscreen target).
+    pub passes: u32,
+}
+
 pub struct QuadGl {
     pipelines: PipelinesStorage,
 
     draw_calls: Vec<DrawCall>,
     draw_calls_bindings: Vec<Bindings>,
     draw_calls_count: usize,
+    counters: DrawCounters,
     state: GlState,
     start_time: f64,
 
@@ -618,6 +632,7 @@ impl QuadGl {
             draw_calls: Vec::with_capacity(200),
             draw_calls_bindings: Vec::with_capacity(200),
             draw_calls_count: 0,
+            counters: DrawCounters::default(),
             start_time: miniquad::date::now(),
 
             white_texture,
@@ -764,6 +779,7 @@ impl QuadGl {
                 if current_pass.is_some() {
                     ctx.end_render_pass();
                 }
+                self.counters.passes += 1;
                 if let Some(render_pass) = dc.render_pass {
                     ctx.begin_pass(Some(render_pass), PassAction::Nothing);
                 } else {
@@ -820,6 +836,9 @@ impl QuadGl {
             PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "_Time", time);
             ctx.apply_uniforms_from_bytes(uniforms.as_ptr(), uniforms.len());
             ctx.draw(0, dc.indices_count as i32, 1);
+            self.counters.draw_calls += 1;
+            self.counters.vertices += dc.vertices_count as u32;
+            self.counters.indices += dc.indices_count as u32;
 
             if dc.capture {
                 telemetry::track_drawcall(&pipeline.pipeline, bindings, dc.indices_count);
@@ -837,6 +856,11 @@ impl QuadGl {
 
         self.clear_draw_calls();
         self.pipelines.garbage_collect(ctx);
+    }
+
+    /// What the flushes since the last call submitted, resetting the count.
+    pub fn take_counters(&mut self) -> DrawCounters {
+        std::mem::take(&mut self.counters)
     }
 
     pub(crate) fn capture(&mut self, capture: bool) {

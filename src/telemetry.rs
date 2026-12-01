@@ -1,6 +1,8 @@
 use crate::{get_context, get_quad_context, time::get_time};
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
+
+pub use crate::quad_gl::DrawCounters;
 
 static mut PROFILER: Option<Profiler> = None;
 
@@ -378,4 +380,33 @@ pub(crate) fn track_drawcall(
 
 pub fn textures_count() -> usize {
     get_context().textures.len()
+}
+
+/// Cheap counters for the last finished frame. Unlike zones they are always
+/// on, so an application can show them in a debug overlay on any device.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameCounters {
+    /// What the batcher submitted.
+    pub draw: DrawCounters,
+    /// Seconds spent ending the frame: uploading the batched geometry and
+    /// issuing its draw calls to the driver (CPU time, not GPU time).
+    pub submit_time: f32,
+}
+
+thread_local! {
+    static LAST_COUNTERS: Cell<FrameCounters> = const {
+        Cell::new(FrameCounters {
+            draw: DrawCounters { draw_calls: 0, vertices: 0, indices: 0, passes: 0 },
+            submit_time: 0.,
+        })
+    };
+}
+
+/// Counters for the last finished frame.
+pub fn last_frame_counters() -> FrameCounters {
+    LAST_COUNTERS.with(Cell::get)
+}
+
+pub(crate) fn set_last_frame_counters(counters: FrameCounters) {
+    LAST_COUNTERS.with(|last| last.set(counters));
 }

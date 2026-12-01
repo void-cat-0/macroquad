@@ -980,7 +980,12 @@ impl EventHandler for Stage {
 
             {
                 let _z = telemetry::ZoneGuard::new("Event::draw end_frame");
+                let start = date::now();
                 get_context().end_frame();
+                telemetry::set_last_frame_counters(telemetry::FrameCounters {
+                    draw: get_context().gl.take_counters(),
+                    submit_time: (date::now() - start) as f32,
+                });
             }
             get_context().frame_time = date::now() - get_context().last_frame_time;
             get_context().last_frame_time = date::now();
