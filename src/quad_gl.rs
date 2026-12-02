@@ -600,12 +600,26 @@ pub struct DrawCounters {
     pub passes: u32,
 }
 
+struct GroupBuffers {
+    vertex_buffer: BufferId,
+    vertex_capacity: usize,
+    index_buffer: BufferId,
+    index_capacity: usize,
+}
+
 pub struct QuadGl {
     pipelines: PipelinesStorage,
 
     draw_calls: Vec<DrawCall>,
-    draw_calls_bindings: Vec<Bindings>,
     draw_calls_count: usize,
+    /// Vertex and index buffers shared by the draw calls of one flush, one
+    /// pair per run of draw calls that fits a 16-bit index range.
+    group_buffers: Vec<GroupBuffers>,
+    /// Indices of the current run, rebased onto its first vertex.
+    group_indices: Vec<u16>,
+    /// The uniforms most recently sent, to skip identical ones.
+    last_uniforms: Vec<u8>,
+    images: Vec<miniquad::TextureId>,
     counters: DrawCounters,
     state: GlState,
     start_time: f64,
@@ -642,8 +656,11 @@ impl QuadGl {
                 capture: false,
             },
             draw_calls: Vec::with_capacity(200),
-            draw_calls_bindings: Vec::with_capacity(200),
             draw_calls_count: 0,
+            group_buffers: Vec::new(),
+            group_indices: Vec::new(),
+            last_uniforms: Vec::new(),
+            images: Vec::new(),
             counters: DrawCounters::default(),
             start_time: miniquad::date::now(),
 
@@ -737,129 +754,179 @@ impl QuadGl {
         crate::retained::end_pass_if_active(ctx);
 
         let white_texture = self.white_texture;
-
-        for _ in 0..self.draw_calls.len() - self.draw_calls_bindings.len() {
-            let vertex_buffer = ctx.new_buffer(
-                BufferType::VertexBuffer,
-                BufferUsage::Stream,
-                BufferSource::empty::<Vertex>(self.max_vertices),
-            );
-            let index_buffer = ctx.new_buffer(
-                BufferType::IndexBuffer,
-                BufferUsage::Stream,
-                BufferSource::empty::<u16>(self.max_indices),
-            );
-            let bindings = Bindings {
-                vertex_buffers: vec![vertex_buffer],
-                index_buffer,
-                images: vec![white_texture, white_texture],
-            };
-
-            self.draw_calls_bindings.push(bindings);
-        }
-        assert_eq!(self.draw_calls_bindings.len(), self.draw_calls.len());
-
         let (screen_width, screen_height) = miniquad::window::screen_size();
         let time = (miniquad::date::now() - self.start_time) as f32;
         let time = glam::vec4(time, time.sin(), time.cos(), 0.);
 
         let mut current_pass: Option<Option<RenderPass>> = None;
+        // State the previous draw call left, to skip repeating it. Reset
+        // whenever a pass begins or the screen is snapshotted.
+        let mut last_pipeline: Option<GlPipeline> = None;
+        let mut last_viewport: Option<(i32, i32, i32, i32)> = None;
+        let mut last_scissor: Option<(i32, i32, i32, i32)> = None;
+        let mut uniforms_valid = false;
 
-        for (dc, bindings) in self.draw_calls[0..self.draw_calls_count]
-            .iter_mut()
-            .zip(self.draw_calls_bindings.iter_mut())
-        {
-            let pipeline = self.pipelines.get_quad_pipeline_mut(dc.pipeline);
-
-            let (width, height) = if let Some(render_pass) = dc.render_pass {
-                let render_texture = ctx.render_pass_texture(render_pass);
-                let (width, height) = ctx.texture_size(render_texture);
-                (width, height)
-            } else {
-                (screen_width as u32, screen_height as u32)
+        // Upload the flush in runs of draw calls whose vertices fit one
+        // 16-bit index range (usually all of them): one vertex and one index
+        // upload per run instead of two per draw call, and the vertex
+        // attributes stay bound across the run.
+        let count = self.draw_calls_count;
+        let mut first = 0;
+        let mut group = 0;
+        while first < count {
+            let base = self.draw_calls[first].vertices_start;
+            let mut end = first;
+            while end < count {
+                let dc = &self.draw_calls[end];
+                if end > first && dc.vertices_start + dc.vertices_count - base > u16::MAX as usize + 1 {
+                    break;
+                }
+                end += 1;
+            }
+            let last = &self.draw_calls[end - 1];
+            let vertex_end = last.vertices_start + last.vertices_count;
+            self.group_indices.clear();
+            for dc in &mut self.draw_calls[first..end] {
+                let offset = (dc.vertices_start - base) as u16;
+                let source = &self.batch_index_buffer[dc.indices_start..dc.indices_start + dc.indices_count];
+                dc.indices_start = self.group_indices.len();
+                self.group_indices.extend(source.iter().map(|index| index + offset));
+            }
+            let vertices = vertex_end - base;
+            let indices = self.group_indices.len();
+            if group == self.group_buffers.len()
+                || self.group_buffers[group].vertex_capacity < vertices
+                || self.group_buffers[group].index_capacity < indices
+            {
+                let vertex_capacity = vertices.max(self.max_vertices).next_power_of_two().min(u16::MAX as usize + 1);
+                let index_capacity = indices.max(self.max_indices).next_power_of_two();
+                let buffers = GroupBuffers {
+                    vertex_buffer: ctx.new_buffer(
+                        BufferType::VertexBuffer,
+                        BufferUsage::Stream,
+                        BufferSource::empty::<Vertex>(vertex_capacity),
+                    ),
+                    vertex_capacity,
+                    index_buffer: ctx.new_buffer(
+                        BufferType::IndexBuffer,
+                        BufferUsage::Stream,
+                        BufferSource::empty::<u16>(index_capacity),
+                    ),
+                    index_capacity,
+                };
+                if group == self.group_buffers.len() {
+                    self.group_buffers.push(buffers);
+                } else {
+                    let old = std::mem::replace(&mut self.group_buffers[group], buffers);
+                    ctx.delete_buffer(old.vertex_buffer);
+                    ctx.delete_buffer(old.index_buffer);
+                }
+            }
+            let buffers = &self.group_buffers[group];
+            ctx.buffer_update(
+                buffers.vertex_buffer,
+                BufferSource::slice(&self.batch_vertex_buffer[base..vertex_end]),
+            );
+            ctx.buffer_update(buffers.index_buffer, BufferSource::slice(&self.group_indices));
+            let mut bindings = Bindings {
+                vertex_buffers: vec![buffers.vertex_buffer],
+                index_buffer: buffers.index_buffer,
+                images: std::mem::take(&mut self.images),
             };
 
-            if pipeline.wants_screen_texture {
-                if current_pass.is_some() {
-                    ctx.end_render_pass();
-                    current_pass = None;
-                }
-                self.state.snapshotter.snapshot(ctx, dc.render_pass);
-            }
+            for dc in &mut self.draw_calls[first..end] {
+                let pipeline = self.pipelines.get_quad_pipeline_mut(dc.pipeline);
 
-            if current_pass != Some(dc.render_pass) {
-                if current_pass.is_some() {
-                    ctx.end_render_pass();
-                }
-                self.counters.passes += 1;
-                if let Some(render_pass) = dc.render_pass {
-                    ctx.begin_pass(Some(render_pass), PassAction::Nothing);
+                let (width, height) = if let Some(render_pass) = dc.render_pass {
+                    let render_texture = ctx.render_pass_texture(render_pass);
+                    ctx.texture_size(render_texture)
                 } else {
-                    ctx.begin_default_pass(PassAction::Nothing);
+                    (screen_width as u32, screen_height as u32)
+                };
+
+                if pipeline.wants_screen_texture {
+                    if current_pass.is_some() {
+                        ctx.end_render_pass();
+                        current_pass = None;
+                    }
+                    self.state.snapshotter.snapshot(ctx, dc.render_pass);
+                    last_pipeline = None;
                 }
-                current_pass = Some(dc.render_pass);
+
+                if current_pass != Some(dc.render_pass) {
+                    if current_pass.is_some() {
+                        ctx.end_render_pass();
+                    }
+                    self.counters.passes += 1;
+                    if let Some(render_pass) = dc.render_pass {
+                        ctx.begin_pass(Some(render_pass), PassAction::Nothing);
+                    } else {
+                        ctx.begin_default_pass(PassAction::Nothing);
+                    }
+                    current_pass = Some(dc.render_pass);
+                    last_pipeline = None;
+                }
+
+                bindings.images.clear();
+                bindings.images.push(dc.texture.unwrap_or(white_texture));
+                bindings.images.push(self.state.snapshotter.screen_texture.unwrap_or(white_texture));
+                bindings.images.extend(
+                    dc.material_textures
+                        .iter()
+                        .map(|texture| texture.as_ref().map_or(white_texture, |texture| texture.id)),
+                );
+
+                if last_pipeline != Some(dc.pipeline) {
+                    ctx.apply_pipeline(&pipeline.pipeline);
+                    last_pipeline = Some(dc.pipeline);
+                    last_viewport = None;
+                    last_scissor = None;
+                    uniforms_valid = false;
+                }
+                let viewport = dc.viewport.unwrap_or((0, 0, width as i32, height as i32));
+                if last_viewport != Some(viewport) {
+                    ctx.apply_viewport(viewport.0, viewport.1, viewport.2, viewport.3);
+                    last_viewport = Some(viewport);
+                }
+                let scissor = match dc.clip {
+                    Some(clip) => (clip.0, height as i32 - (clip.1 + clip.3), clip.2, clip.3),
+                    None => (0, 0, width as i32, height as i32),
+                };
+                if last_scissor != Some(scissor) {
+                    ctx.apply_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
+                    last_scissor = Some(scissor);
+                }
+                ctx.apply_bindings(&bindings);
+
+                // Set built-ins on the queued snapshot, not the live material.
+                let uniforms = dc.uniforms.as_mut().unwrap_or(&mut pipeline.uniforms_data);
+                PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "Projection", projection);
+                PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "Model", dc.model);
+                PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "_Time", time);
+                if !uniforms_valid || self.last_uniforms != *uniforms {
+                    ctx.apply_uniforms_from_bytes(uniforms.as_ptr(), uniforms.len());
+                    self.last_uniforms.clone_from(uniforms);
+                    uniforms_valid = true;
+                }
+                ctx.draw(dc.indices_start as i32, dc.indices_count as i32, 1);
+                self.counters.draw_calls += 1;
+                self.counters.vertices += dc.vertices_count as u32;
+                self.counters.indices += dc.indices_count as u32;
+
+                if dc.capture {
+                    telemetry::track_drawcall(&pipeline.pipeline, &bindings, dc.indices_count);
+                    // The capture draws on its own.
+                    last_pipeline = None;
+                }
+
+                dc.vertices_count = 0;
+                dc.indices_count = 0;
+                dc.vertices_start = 0;
+                dc.indices_start = 0;
             }
-
-            ctx.buffer_update(
-                bindings.vertex_buffers[0],
-                BufferSource::slice(
-                    &self.batch_vertex_buffer
-                        [dc.vertices_start..(dc.vertices_start + dc.vertices_count)],
-                ),
-            );
-            ctx.buffer_update(
-                bindings.index_buffer,
-                BufferSource::slice(
-                    &self.batch_index_buffer
-                        [dc.indices_start..(dc.indices_start + dc.indices_count)],
-                ),
-            );
-
-            bindings.images[0] = dc.texture.unwrap_or(white_texture);
-            bindings.images[1] = self
-                .state
-                .snapshotter
-                .screen_texture
-                .unwrap_or(white_texture);
-            bindings.images.truncate(2);
-            bindings.images.extend(
-                dc.material_textures
-                    .iter()
-                    .map(|texture| texture.as_ref().map_or(white_texture, |texture| texture.id)),
-            );
-
-            ctx.apply_pipeline(&pipeline.pipeline);
-            if let Some((x, y, w, h)) = dc.viewport {
-                ctx.apply_viewport(x, y, w, h);
-            } else {
-                ctx.apply_viewport(0, 0, width as i32, height as i32);
-            }
-            if let Some(clip) = dc.clip {
-                ctx.apply_scissor_rect(clip.0, height as i32 - (clip.1 + clip.3), clip.2, clip.3);
-            } else {
-                ctx.apply_scissor_rect(0, 0, width as i32, height as i32);
-            }
-            ctx.apply_bindings(bindings);
-
-            // Set built-ins on the queued snapshot, not the live material.
-            let uniforms = dc.uniforms.as_mut().unwrap_or(&mut pipeline.uniforms_data);
-            PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "Projection", projection);
-            PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "Model", dc.model);
-            PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "_Time", time);
-            ctx.apply_uniforms_from_bytes(uniforms.as_ptr(), uniforms.len());
-            ctx.draw(0, dc.indices_count as i32, 1);
-            self.counters.draw_calls += 1;
-            self.counters.vertices += dc.vertices_count as u32;
-            self.counters.indices += dc.indices_count as u32;
-
-            if dc.capture {
-                telemetry::track_drawcall(&pipeline.pipeline, bindings, dc.indices_count);
-            }
-
-            dc.vertices_count = 0;
-            dc.indices_count = 0;
-            dc.vertices_start = 0;
-            dc.indices_start = 0;
+            self.images = std::mem::take(&mut bindings.images);
+            first = end;
+            group += 1;
         }
 
         if current_pass.is_some() {
@@ -1161,26 +1228,10 @@ impl QuadGl {
             draw_call.indices_start = 0;
             draw_call.vertices_start = 0;
         }
-        for binding in &mut self.draw_calls_bindings {
-            ctx.delete_buffer(binding.index_buffer);
-            for vertex_buffer in &binding.vertex_buffers {
-                ctx.delete_buffer(*vertex_buffer);
-            }
-            let vertex_buffer = ctx.new_buffer(
-                BufferType::VertexBuffer,
-                BufferUsage::Stream,
-                BufferSource::empty::<Vertex>(self.max_vertices),
-            );
-            let index_buffer = ctx.new_buffer(
-                BufferType::IndexBuffer,
-                BufferUsage::Stream,
-                BufferSource::empty::<u16>(self.max_indices),
-            );
-            *binding = Bindings {
-                vertex_buffers: vec![vertex_buffer],
-                index_buffer,
-                images: vec![self.white_texture, self.white_texture],
-            };
+        // Shared buffers grow on demand; drop them so they are sized anew.
+        for buffers in self.group_buffers.drain(..) {
+            ctx.delete_buffer(buffers.vertex_buffer);
+            ctx.delete_buffer(buffers.index_buffer);
         }
     }
 }
