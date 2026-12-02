@@ -300,11 +300,12 @@ struct PipelineExt {
 }
 
 impl PipelineExt {
-    fn set_uniform<T>(&mut self, name: &str, uniform: T) {
-        Self::write_uniform(&self.uniforms, &mut self.uniforms_data, name, uniform);
+    /// Returns whether the stored value changed.
+    fn set_uniform<T>(&mut self, name: &str, uniform: T) -> bool {
+        Self::write_uniform(&self.uniforms, &mut self.uniforms_data, name, uniform)
     }
 
-    fn write_uniform<T>(uniforms: &[Uniform], data: &mut [u8], name: &str, uniform: T) {
+    fn write_uniform<T>(uniforms: &[Uniform], data: &mut [u8], name: &str, uniform: T) -> bool {
         let uniform_meta = uniforms.iter().find(
             |Uniform {
                  name: uniform_name, ..
@@ -312,7 +313,7 @@ impl PipelineExt {
         );
         if uniform_meta.is_none() {
             warn!("Trying to set non-existing uniform: {}", name);
-            return;
+            return false;
         }
         let uniform_meta = uniform_meta.unwrap();
         let uniform_format = uniform_meta.uniform_type;
@@ -326,17 +327,22 @@ impl PipelineExt {
                 uniform_byte_size,
                 size_of::<T>()
             );
-            return;
+            return false;
         }
         if uniform_byte_size != uniform_meta.byte_size {
             warn!("set_uniform do not support uniform arrays");
-            return;
+            return false;
         }
+        let mut changed = false;
         macro_rules! transmute_uniform {
             ($uniform_size:expr_2021, $byte_offset:expr_2021, $n:expr_2021) => {
                 if $uniform_size == $n {
                     let bytes: [u8; $n] = unsafe { std::mem::transmute_copy(&uniform) };
-                    data[$byte_offset..$byte_offset + $n].copy_from_slice(&bytes);
+                    let slot = &mut data[$byte_offset..$byte_offset + $n];
+                    if slot != bytes {
+                        slot.copy_from_slice(&bytes);
+                        changed = true;
+                    }
                 }
             };
         }
@@ -345,9 +351,11 @@ impl PipelineExt {
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 12);
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 16);
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 64);
+        changed
     }
 
-    fn set_uniform_array<T: ToBytes>(&mut self, name: &str, uniform: &[T]) {
+    /// Returns whether the stored value changed.
+    fn set_uniform_array<T: ToBytes>(&mut self, name: &str, uniform: &[T]) -> bool {
         let uniform_meta = self.uniforms.iter().find(
             |Uniform {
                  name: uniform_name, ..
@@ -355,7 +363,7 @@ impl PipelineExt {
         );
         if uniform_meta.is_none() {
             warn!("Trying to set non-existing uniform: {}", name);
-            return;
+            return false;
         }
         let uniform_meta = uniform_meta.unwrap();
         let uniform_byte_size = uniform_meta.byte_size;
@@ -369,10 +377,14 @@ impl PipelineExt {
                 uniform_byte_size,
                 size_of::<T>()
             );
-            return;
+            return false;
         }
-        self.uniforms_data[uniform_byte_offset..uniform_byte_offset + uniform_byte_size]
-            .copy_from_slice(&data[..uniform_byte_size]);
+        let slot = &mut self.uniforms_data[uniform_byte_offset..uniform_byte_offset + uniform_byte_size];
+        if *slot == data[..uniform_byte_size] {
+            return false;
+        }
+        slot.copy_from_slice(&data[..uniform_byte_size]);
+        true
     }
 }
 
@@ -941,11 +953,10 @@ impl QuadGl {
     }
 
     pub fn pipeline(&mut self, pipeline: Option<GlPipeline>) {
-        if self.state.pipeline == pipeline {
-            return;
-        }
-
-        self.state.break_batching = true;
+        // No forced split: `geometry` already starts a new draw call when the
+        // pipeline differs from the last one, and uniform or texture changes
+        // split on their own. Switching away and back to the same material
+        // (a material scope around each draw) then keeps one batch.
         self.state.pipeline = pipeline;
     }
 
@@ -1069,11 +1080,15 @@ impl QuadGl {
     }
 
     pub fn set_uniform<T>(&mut self, pipeline: GlPipeline, name: &str, uniform: T) {
-        self.state.break_batching = true;
-
-        self.pipelines
+        // Rewriting the same value (a clip scope re-applying its uniforms for
+        // every draw, say) keeps the batch: queued geometry already holds it.
+        if self
+            .pipelines
             .get_quad_pipeline_mut(pipeline)
-            .set_uniform(name, uniform);
+            .set_uniform(name, uniform)
+        {
+            self.state.break_batching = true;
+        }
     }
     pub fn set_uniform_array<T: ToBytes>(
         &mut self,
@@ -1081,11 +1096,13 @@ impl QuadGl {
         name: &str,
         uniform: &[T],
     ) {
-        self.state.break_batching = true;
-
-        self.pipelines
+        if self
+            .pipelines
             .get_quad_pipeline_mut(pipeline)
-            .set_uniform_array(name, uniform);
+            .set_uniform_array(name, uniform)
+        {
+            self.state.break_batching = true;
+        }
     }
 
     pub fn set_texture(&mut self, pipeline: GlPipeline, name: &str, texture: Texture2D) {
@@ -1100,19 +1117,20 @@ impl QuadGl {
         texture: Texture2D,
         id: MiniquadTexture,
     ) {
-        let active = self.state.pipeline == Some(pipeline);
         let pipeline = self.pipelines.get_quad_pipeline_mut(pipeline);
         let texture = MaterialTexture {
             id,
             _owner: texture,
         };
         let mut found = false;
+        let mut changed = false;
         for (slot_name, slot) in pipeline
             .texture_names
             .iter()
             .zip(&mut pipeline.texture_bindings)
         {
             if slot_name == name {
+                changed |= slot.as_ref().is_none_or(|bound| bound.id != texture.id);
                 *slot = Some(texture.clone());
                 found = true;
             }
@@ -1121,9 +1139,12 @@ impl QuadGl {
             warn!("unknown material texture '{name}'");
             return;
         }
-        // Split only the affected batch. Previously queued geometry keeps its
-        // own bindings and can still be submitted at the normal flush point.
-        self.state.break_batching |= active;
+        // Split only when the binding changed. Previously queued geometry
+        // keeps its own bindings and can still be submitted at the normal
+        // flush point. The pipeline may be inactive now and selected again
+        // before the next draw, which then must not join a batch that holds
+        // the old binding.
+        self.state.break_batching |= changed;
     }
 
     pub(crate) fn update_drawcall_capacity(
