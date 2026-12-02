@@ -1094,6 +1094,13 @@ impl QuadGl {
     }
 
     pub fn geometry(&mut self, vertices: &[Vertex], indices: &[u16]) {
+        self.geometry_with(vertices, indices, |vertex| *vertex);
+    }
+
+    /// Like [`Self::geometry`], passing each vertex through `map` on its way
+    /// into the batch: moving or fading cached geometry this way costs no
+    /// copy of its own.
+    pub fn geometry_with(&mut self, vertices: &[Vertex], indices: &[u16], map: impl Fn(&Vertex) -> Vertex) {
         if vertices.len() >= self.max_vertices || indices.len() >= self.max_indices {
             warn!("geometry() exceeded max drawcall size, clamping");
         }
@@ -1198,12 +1205,15 @@ impl QuadGl {
         let start = self.batch_vertex_buffer.len();
         if bake {
             let matrix = self.state.model();
-            self.batch_vertex_buffer.extend(vertices.iter().map(|vertex| Vertex {
-                position: matrix.transform_point3(vertex.position),
-                ..*vertex
+            self.batch_vertex_buffer.extend(vertices.iter().map(|vertex| {
+                let vertex = map(vertex);
+                Vertex {
+                    position: matrix.transform_point3(vertex.position),
+                    ..vertex
+                }
             }));
         } else {
-            self.batch_vertex_buffer.extend(vertices);
+            self.batch_vertex_buffer.extend(vertices.iter().map(map));
         }
         if slot > 0 {
             for vertex in &mut self.batch_vertex_buffer[start..] {
