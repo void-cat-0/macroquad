@@ -44,7 +44,8 @@ attribute vec4 color0;
 
 varying lowp vec2 v_uv;
 varying lowp vec4 v_color;
-varying highp vec2 v_pos;
+varying highp vec2 v_pos_h;
+varying highp float v_pos_w;
 
 uniform mat4 Model;
 uniform mat4 Projection;
@@ -53,7 +54,8 @@ uniform float Alpha;
 void main() {
     vec4 world = Model * vec4(position, 0.0, 1.0);
     gl_Position = Projection * world;
-    v_pos = world.xy;
+    v_pos_h = world.xy;
+    v_pos_w = world.w;
     v_uv = texcoord;
     v_color = vec4(color0.rgb, color0.a * Alpha);
 }
@@ -71,6 +73,24 @@ void main() {
     gl_FragColor = v_color * texture2D(Texture, v_uv);
 }
 "#;
+
+/// `fragment` with its `v_pos` varying declaration replaced by the
+/// homogeneous position the vertex shader passes and a macro that divides
+/// it. Under a perspective model matrix the position after Model is
+/// homogeneous; a varying of the divided point would be interpolated
+/// wrongly (GLSL ES 1.0 has no `noperspective`), so each fragment divides.
+pub fn with_screen_position(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len() + 128);
+    for line in fragment.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("varying") && trimmed.trim_end_matches(';').split_whitespace().last() == Some("v_pos") {
+            out.push_str("varying highp vec2 v_pos_h;\nvarying highp float v_pos_w;\n#define v_pos (v_pos_h / v_pos_w)\n");
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
 
 #[derive(Clone, Copy)]
 struct ActivePass {
@@ -139,6 +159,13 @@ fn ensure_pipeline(ctx: &mut dyn miniquad::RenderingBackend) -> Pipeline {
                 color_blend: Some(BlendState::new(
                     Equation::Add,
                     BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                // "Over" for alpha too, so a window cleared opaque stays opaque
+                // under translucent draws.
+                alpha_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::One,
                     BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
                 )),
                 ..Default::default()
@@ -321,11 +348,12 @@ impl RetainedMaterial {
         let mut images = vec!["Texture".to_string()];
         images.extend(textures.iter().map(|(name, _)| name.clone()));
 
+        let fragment = with_screen_position(fragment);
         let shader = ctx
             .new_shader(
                 ShaderSource::Glsl {
                     vertex: VERTEX,
-                    fragment,
+                    fragment: &fragment,
                 },
                 ShaderMeta {
                     uniforms: UniformBlockLayout {
@@ -351,6 +379,13 @@ impl RetainedMaterial {
                 color_blend: Some(BlendState::new(
                     Equation::Add,
                     BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                // "Over" for alpha too, so a window cleared opaque stays opaque
+                // under translucent draws.
+                alpha_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::One,
                     BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
                 )),
                 ..Default::default()

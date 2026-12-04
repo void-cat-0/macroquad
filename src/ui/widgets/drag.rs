@@ -107,20 +107,20 @@ impl<'a> Drag<'a> {
             .contains(context.input.mouse_position);
 
         // state transition between editbox and dragbox
-        if s.in_editbox == false {
+        if !s.in_editbox {
             if hovered && context.input.is_mouse_down() && context.input.modifier_ctrl {
                 s.in_editbox = true;
             }
         } else {
             if context.input.escape
                 || context.input.enter
-                || (hovered == false && context.input.is_mouse_down())
+                || (!hovered && context.input.is_mouse_down())
             {
                 s.in_editbox = false;
             }
         }
 
-        if s.in_editbox == false {
+        if !s.in_editbox {
             let context = ui.get_active_window_context();
 
             // context.window.painter.draw_rect(
@@ -148,7 +148,7 @@ impl<'a> Drag<'a> {
             );
 
             if let Some(drag) = s.drag {
-                if context.input.is_mouse_down == false {
+                if !context.input.is_mouse_down {
                     s.drag = None;
                     context.input.cursor_grabbed = false;
                     if !hovered {
@@ -193,22 +193,22 @@ impl<'a> Drag<'a> {
                 .multiline(false)
                 .ui(ui, &mut s.string);
 
-            if let Ok(n) = s.string.parse() {
+            match s.string.parse() { Ok(n) => {
                 *data = n;
                 s.string_represents = n.into();
                 s.before = s.string.clone();
-            } else if s.string.is_empty() {
+            } _ => if s.string.is_empty() {
                 *data = T::default();
                 s.string_represents = 0.0;
                 s.before = s.string.clone();
             } else {
                 s.string = s.before.clone();
-            }
+            }}
         }
 
         let context = ui.get_active_window_context();
 
-        if self.label.is_empty() == false {
+        if !self.label.is_empty() {
             context.window.painter.draw_element_label(
                 &context.style.label_style,
                 Vec2::new(pos.x + size.x / 2. + 5., pos.y),

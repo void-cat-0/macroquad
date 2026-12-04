@@ -1,5 +1,3 @@
-#[cfg(target_os = "android")]
-use crate::get_quad_context;
 use crate::{
     math::{vec2, Rect, Vec2},
     ui::{ElementState, Id, InputCharacter, Key, KeyCode, Layout, Ui},
@@ -101,7 +99,7 @@ impl<'a> Editbox<'a> {
                 } => {
                     // Don't insert control characters
                     if !character.is_control()
-                        && self.filter.as_ref().map_or(true, |f| f(character))
+                        && self.filter.as_ref().is_none_or(|f| f(character))
                     {
                         if state.selection.is_some() {
                             state.delete_selected(text);
@@ -135,8 +133,8 @@ impl<'a> Editbox<'a> {
                     modifier_ctrl: true,
                     ..
                 } => {
-                    if let Some(clipboard) = clipboard.get() {
-                        if clipboard.len() != 0 {
+                    if let Some(clipboard) = clipboard.get()
+                        && !clipboard.is_empty() {
                             if state.selection.is_some() {
                                 state.delete_selected(text);
                             }
@@ -151,7 +149,6 @@ impl<'a> Editbox<'a> {
                                 state.insert_string(text, clipboard.chars().collect());
                             }
                         }
-                    }
                 }
                 InputCharacter {
                     key: Key::KeyCode(A),
@@ -269,7 +266,7 @@ impl<'a> Editbox<'a> {
                     let to_line_end = state.find_line_end(text) as i32;
 
                     state.move_cursor(text, to_line_end, modifier_shift);
-                    if text.len() != 0 && state.cursor < text.len() as u32 - 1 {
+                    if !text.is_empty() && state.cursor < text.len() as u32 - 1 {
                         state.move_cursor(text, 1, modifier_shift);
                         state.move_cursor_within_line(text, to_line_begin, modifier_shift);
                     }
@@ -297,13 +294,20 @@ impl<'a> Editbox<'a> {
             #[cfg(target_os = "android")]
             miniquad::window::show_keyboard(true);
             *context.input_focus = Some(self.id);
-            miniquad::window::set_ime_enabled(true);
+            miniquad::window::start_text_input(miniquad::TextInputConfig {
+                kind: if self.multiline {
+                    miniquad::TextInputKind::Multiline
+                } else {
+                    miniquad::TextInputKind::Text
+                },
+                ..Default::default()
+            });
         }
-        if context.input_focused(self.id) && context.input.click_down() && hovered == false {
+        if context.input_focused(self.id) && context.input.click_down() && !hovered {
             #[cfg(target_os = "android")]
             miniquad::window::show_keyboard(false);
             *context.input_focus = None;
-            miniquad::window::set_ime_enabled(false);
+            miniquad::window::stop_text_input();
         }
 
         let state = context
@@ -326,7 +330,7 @@ impl<'a> Editbox<'a> {
         }
 
         let input_focused =
-            context.input_focus.map_or(false, |id| id == self.id) && context.focused;
+            context.input_focus.is_some_and(|id| id == self.id) && context.focused;
 
         let is_tab_selected = context
             .tab_selector
@@ -336,10 +340,13 @@ impl<'a> Editbox<'a> {
         }
 
         // reset selection state when lost focus
-        if context.focused == false || input_focused == false {
+        if !context.focused || !input_focused {
             state.deselect();
             state.clicks_counter = 0;
-            miniquad::window::set_ime_enabled(false);
+            // Only end a session this box may have started.
+            if input_focused && miniquad::window::text_input().is_some() {
+                miniquad::window::stop_text_input();
+            }
         }
         if time - state.last_click_time > 3. * text_editor::DOUBLE_CLICK_TIME {
             state.clicks_counter = 0;
@@ -347,7 +354,7 @@ impl<'a> Editbox<'a> {
 
         let mut edited = false;
         if context.focused && input_focused {
-            edited = context.input.input_buffer.len() != 0;
+            edited = !context.input.input_buffer.is_empty();
             self.apply_keyboard_input(
                 &mut context.input.input_buffer,
                 &mut *context.clipboard,
@@ -432,9 +439,11 @@ impl<'a> Editbox<'a> {
                     text_color,
                     None,
                 );
-                miniquad::window::set_ime_position(
-                    (pos.x + x) as i32,
-                    (pos.y + y + font_size as f32) as i32,
+                miniquad::window::set_text_input_rect(
+                    pos.x + x,
+                    pos.y + y + 2.,
+                    2.,
+                    font_size as f32 - 5.,
                 );
             }
 
@@ -480,7 +489,7 @@ impl<'a> Editbox<'a> {
                     .unwrap_or(0.);
             }
 
-            if clicked == false && hovered && context.input.is_mouse_down() && input_focused {
+            if !clicked && hovered && context.input.is_mouse_down() && input_focused {
                 let cursor_on_current_line =
                     (context.input.mouse_position.y - (pos.y + y + line_height / 2.)).abs()
                         < line_height / 2. + 0.1;

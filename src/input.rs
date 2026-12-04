@@ -142,7 +142,7 @@ pub fn is_key_released(key_code: KeyCode) -> bool {
 /// Detect if any key is being pressed
 pub fn is_any_key_down() -> bool {
     let context = get_context();
-    context.keys_down.len() > 0
+    !context.keys_down.is_empty()
 }
 
 /// Return the last pressed char.
@@ -163,10 +163,13 @@ pub fn get_ime_preedit() -> Option<(String, usize)> {
     }
 }
 
-/// Return the next IME commit event, if any.
+/// Return the next IME commit event, if any, oldest first.
 pub fn get_ime_commit() -> Option<ImeCommit> {
     let context = get_context();
-    context.ime_commit_queue.pop().map(|entry| match entry {
+    if context.ime_commit_queue.is_empty() {
+        return None;
+    }
+    Some(match context.ime_commit_queue.remove(0) {
         Some(text) => ImeCommit::Text(text),
         None => ImeCommit::Cancel,
     })
@@ -229,6 +232,7 @@ pub fn clear_input_queue() {
     context.chars_pressed_ui_queue.clear();
     context.mouse_pressed.clear();
     context.keys_pressed.clear();
+    context.ime_commit_queue.clear();
 }
 
 /// Detect if the button is being pressed

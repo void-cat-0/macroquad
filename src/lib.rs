@@ -170,8 +170,9 @@ pub(crate) mod thread_assert {
             thread_local! {
                 static CURRENT_THREAD_ID: std::thread::ThreadId = std::thread::current().id();
             }
-            assert!(THREAD_ID.is_some());
-            assert!(THREAD_ID.unwrap() == CURRENT_THREAD_ID.with(|id| *id));
+            let thread = *std::ptr::addr_of!(THREAD_ID);
+            assert!(thread.is_some());
+            assert!(thread.unwrap() == CURRENT_THREAD_ID.with(|id| *id));
         }
     }
 }
@@ -291,6 +292,27 @@ enum MiniquadInputEvent {
     },
     WindowMinimized,
     WindowRestored,
+    ImePreedit {
+        text: String,
+        cursor: usize,
+    },
+    ImeCommit(Option<String>),
+    ImeState {
+        text: String,
+        selection_start: usize,
+        selection_end: usize,
+        composing_start: Option<usize>,
+        composing_end: Option<usize>,
+        element_id: u64,
+    },
+    TextInputAction(miniquad::TextInputAction),
+    SoftKeyboard {
+        visible: bool,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
 }
 
 impl MiniquadInputEvent {
@@ -334,6 +356,25 @@ impl MiniquadInputEvent {
             }
             WindowMinimized => t.window_minimized_event(),
             WindowRestored => t.window_restored_event(),
+            ImePreedit { text, cursor } => t.on_ime_preedit(text, *cursor),
+            ImeCommit(text) => t.on_ime_commit(text.as_deref()),
+            ImeState {
+                text,
+                selection_start,
+                selection_end,
+                composing_start,
+                composing_end,
+                element_id,
+            } => t.on_ime_state_changed(
+                text,
+                *selection_start,
+                *selection_end,
+                *composing_start,
+                *composing_end,
+                *element_id,
+            ),
+            TextInputAction(action) => t.text_input_action_event(*action),
+            SoftKeyboard { visible, x, y, w, h } => t.soft_keyboard_event(*visible, *x, *y, *w, *h),
         }
     }
 }
@@ -519,7 +560,7 @@ impl Context {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 static mut CONTEXT: Option<Context> = None;
 
 // This is required for #[macroquad::test]
@@ -535,17 +576,22 @@ pub mod test {
 fn get_context() -> &'static mut Context {
     thread_assert::same_thread();
 
-    unsafe { CONTEXT.as_mut().unwrap_or_else(|| panic!()) }
+    unsafe {
+        (*std::ptr::addr_of_mut!(CONTEXT))
+            .as_mut()
+            .unwrap_or_else(|| panic!())
+    }
 }
 
 fn get_quad_context() -> &'static mut dyn miniquad::RenderingBackend {
     thread_assert::same_thread();
 
     unsafe {
-        assert!(CONTEXT.is_some());
+        let context = (*std::ptr::addr_of_mut!(CONTEXT))
+            .as_mut()
+            .expect("macroquad context");
+        &mut *context.quad_context
     }
-
-    unsafe { &mut *CONTEXT.as_mut().unwrap().quad_context }
 }
 
 struct Stage {
@@ -763,13 +809,42 @@ impl EventHandler for Stage {
     fn on_ime_preedit(&mut self, text: &str, cursor_pos: usize) {
         let context = get_context();
         context.ime_preedit = (text.to_string(), cursor_pos);
+        context.input_events.iter_mut().for_each(|arr| {
+            arr.push(MiniquadInputEvent::ImePreedit {
+                text: text.to_string(),
+                cursor: cursor_pos,
+            });
+        });
     }
 
     fn on_ime_commit(&mut self, text: Option<&str>) {
         let context = get_context();
         context.ime_preedit.0.clear();
         context.ime_preedit.1 = 0;
-        context.ime_commit_queue.push(text.map(|value| value.to_string()));
+        // Bounded: applications that never read commits do not grow it.
+        if context.ime_commit_queue.len() >= 64 {
+            context.ime_commit_queue.remove(0);
+        }
+        context
+            .ime_commit_queue
+            .push(text.map(|value| value.to_string()));
+        context.input_events.iter_mut().for_each(|arr| {
+            arr.push(MiniquadInputEvent::ImeCommit(text.map(str::to_string)));
+        });
+    }
+
+    fn text_input_action_event(&mut self, action: miniquad::TextInputAction) {
+        let context = get_context();
+        context.input_events.iter_mut().for_each(|arr| {
+            arr.push(MiniquadInputEvent::TextInputAction(action));
+        });
+    }
+
+    fn soft_keyboard_event(&mut self, visible: bool, x: f32, y: f32, w: f32, h: f32) {
+        let context = get_context();
+        context.input_events.iter_mut().for_each(|arr| {
+            arr.push(MiniquadInputEvent::SoftKeyboard { visible, x, y, w, h });
+        });
     }
 
     fn on_ime_state_changed(
@@ -790,12 +865,22 @@ impl EventHandler for Stage {
             composing_end,
             element_id,
         });
+        context.input_events.iter_mut().for_each(|arr| {
+            arr.push(MiniquadInputEvent::ImeState {
+                text: text.to_string(),
+                selection_start,
+                selection_end,
+                composing_start,
+                composing_end,
+                element_id,
+            });
+        });
     }
 
     fn key_down_event(&mut self, keycode: KeyCode, modifiers: KeyMods, repeat: bool) {
         let context = get_context();
         context.keys_down.insert(keycode);
-        if repeat == false {
+        if !repeat {
             context.keys_pressed.insert(keycode);
         }
 
@@ -888,15 +973,19 @@ impl EventHandler for Stage {
                 }),
             );
 
-            if result == false {
-                if let Some(recovery_future) = get_context().recovery_future.take() {
+            if !result
+                && let Some(recovery_future) = get_context().recovery_future.take() {
                     self.main_future = recovery_future;
                 }
-            }
 
             {
                 let _z = telemetry::ZoneGuard::new("Event::draw end_frame");
+                let start = date::now();
                 get_context().end_frame();
+                telemetry::set_last_frame_counters(telemetry::FrameCounters {
+                    draw: get_context().gl.take_counters(),
+                    submit_time: (date::now() - start) as f32,
+                });
             }
             get_context().frame_time = date::now() - get_context().last_frame_time;
             get_context().last_frame_time = date::now();
@@ -949,7 +1038,7 @@ impl EventHandler for Stage {
         context.keys_released.extend(context.keys_down.drain());
 
         // Announce all touches as released
-        for (_, touch) in context.touches.iter_mut() {
+        for touch in context.touches.values_mut() {
             touch.phase = input::TouchPhase::Ended;
         }
 
@@ -996,9 +1085,9 @@ pub mod conf {
         ///
         /// Some examples when altering those values migh be convinient:
         /// - for huge 3d models that do not fit into a single draw call, increasing
-        ///     the buffer size might be easier than splitting the model.
+        ///   the buffer size might be easier than splitting the model.
         /// - when each draw_* call got its own material,
-        ///     buffer size might be reduced to save some memory
+        ///   buffer size might be reduced to save some memory
         pub draw_call_vertex_capacity: usize,
         pub draw_call_index_capacity: usize,
     }
@@ -1010,7 +1099,7 @@ pub mod conf {
                 update_on: Some(UpdateTrigger::default()),
                 default_filter_mode: crate::FilterMode::Linear,
                 draw_call_vertex_capacity: 10000,
-                draw_call_index_capacity: 5000,
+                draw_call_index_capacity: 30000,
             }
         }
     }
@@ -1023,7 +1112,7 @@ impl From<miniquad::conf::Conf> for conf::Conf {
             update_on: None,
             default_filter_mode: crate::FilterMode::Linear,
             draw_call_vertex_capacity: 10000,
-            draw_call_index_capacity: 5000,
+            draw_call_index_capacity: 30000,
         }
     }
 }
@@ -1033,6 +1122,7 @@ impl From<miniquad::conf::Conf> for conf::Conf {
 pub struct Window {}
 
 impl Window {
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(label: &str, future: impl Future<Output = ()> + 'static) {
         Window::from_config(
             conf::Conf {
@@ -1069,7 +1159,7 @@ impl Window {
                 main_future: Box::pin(async {
                     future.await;
                     unsafe {
-                        if let Some(ctx) = CONTEXT.as_mut() {
+                        if let Some(ctx) = (*std::ptr::addr_of_mut!(CONTEXT)).as_mut() {
                             ctx.gl.reset();
                         }
                     }
