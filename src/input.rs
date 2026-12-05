@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use crate::prelude::screen_height;
 use crate::prelude::screen_width;
 use crate::Vec2;
-use crate::{get_context, DroppedFile};
-pub use miniquad::{KeyCode, MouseButton};
+use crate::{get_context, DroppedFile, PickedFile};
+pub use miniquad::{FileKind, FilePicker, KeyCode, MouseButton};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TouchPhase {
@@ -275,6 +275,63 @@ pub fn is_quit_requested() -> bool {
 /// Gets the files which have been dropped on the window.
 pub fn get_dropped_files() -> Vec<DroppedFile> {
     get_context().dropped_files()
+}
+
+/// Where the files of this frame were dropped, in logical pixels, on
+/// platforms that say (Windows, Linux, macOS, the web).
+pub fn get_dropped_files_position() -> Option<Vec2> {
+    get_context().dropped_files_position
+}
+
+/// Whether this platform has a file picker.
+pub fn has_file_picker() -> bool {
+    miniquad::window::has_file_picker()
+}
+
+/// Open the system's file picker. Returns false, opening nothing, while
+/// another is open or where there is none. When it closes,
+/// [`take_picked_files`] returns what was picked. On the web, open it in
+/// answer to a press or a key: browsers refuse it otherwise.
+///
+/// ```no_run
+/// use macroquad::input::{open_file_picker, take_picked_files, FileKind, FilePicker};
+/// # async fn f() {
+/// open_file_picker(FilePicker::new(FileKind::Image).multiple(true));
+/// loop {
+///     if let Some(files) = take_picked_files() {
+///         for file in files {
+///             println!("{} ({:?} bytes)", file.name, file.bytes().map(|b| b.len()));
+///         }
+///         break;
+///     }
+///     macroquad::window::next_frame().await;
+/// }
+/// # }
+/// ```
+pub fn open_file_picker(picker: FilePicker) -> bool {
+    miniquad::window::open_file_picker(picker)
+}
+
+/// What the last file picker returned, once: `Some` after it closes
+/// (empty when dismissed), then `None` until another closes.
+pub fn take_picked_files() -> Option<Vec<PickedFile>> {
+    get_context().picked_files.take()
+}
+
+/// Open the system's file picker and wait for it to close: the picked
+/// files, none when it was dismissed or could not open.
+pub async fn pick_files(picker: FilePicker) -> Vec<PickedFile> {
+    // An earlier picker's files are not this one's.
+    take_picked_files();
+    if !open_file_picker(picker) {
+        return Vec::new();
+    }
+    loop {
+        if let Some(files) = take_picked_files() {
+            return files;
+        }
+        crate::window::next_frame().await;
+    }
 }
 
 /// Functions for advanced input processing.

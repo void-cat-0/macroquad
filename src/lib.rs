@@ -236,6 +236,9 @@ struct Context {
     update_on: conf::UpdateTrigger,
 
     dropped_files: Vec<DroppedFile>,
+    dropped_files_position: Option<Vec2>,
+    /// What the last file picker returned, until taken.
+    picked_files: Option<Vec<PickedFile>>,
 }
 
 #[derive(Clone)]
@@ -454,6 +457,8 @@ impl Context {
             update_on,
 
             dropped_files: Vec::new(),
+            dropped_files_position: None,
+            picked_files: None,
         }
     }
 
@@ -535,6 +540,7 @@ impl Context {
         }
 
         self.dropped_files.clear();
+        self.dropped_files_position = None;
     }
 
     pub(crate) fn pixel_perfect_projection_matrix(&self) -> glam::Mat4 {
@@ -931,12 +937,27 @@ impl EventHandler for Stage {
 
     fn files_dropped_event(&mut self) {
         let context = get_context();
+        let scale = miniquad::window::dpi_scale();
+        context.dropped_files_position =
+            miniquad::window::dropped_file_position().map(|(x, y)| Vec2::new(x, y) / scale);
         for i in 0..miniquad::window::dropped_file_count() {
             context.dropped_files.push(DroppedFile {
                 path: miniquad::window::dropped_file_path(i),
                 bytes: miniquad::window::dropped_file_bytes(i),
             });
         }
+    }
+
+    fn files_picked_event(&mut self) {
+        get_context().picked_files = Some(
+            (0..miniquad::window::picked_file_count())
+                .map(|i| PickedFile {
+                    name: miniquad::window::picked_file_name(i).unwrap_or_default(),
+                    path: miniquad::window::picked_file_path(i),
+                    index: i,
+                })
+                .collect(),
+        );
     }
 
     fn draw(&mut self) {
@@ -1173,4 +1194,27 @@ impl Window {
 pub struct DroppedFile {
     pub path: Option<std::path::PathBuf>,
     pub bytes: Option<Vec<u8>>,
+}
+
+/// A file picked with [`input::open_file_picker`] or [`input::pick_files`].
+#[derive(Debug, Clone)]
+pub struct PickedFile {
+    /// The file's name, as the person saw it.
+    pub name: String,
+    /// Where it is on disk; `None` on the web, where only its contents are
+    /// handed over. On Android and iOS this is a copy in the app's cache,
+    /// kept until the next picker closes.
+    pub path: Option<std::path::PathBuf>,
+    index: usize,
+}
+
+impl PickedFile {
+    /// The file's contents, read from disk (or handed over, on the web).
+    /// `None` when it cannot be read, or once another picker has closed.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        match &self.path {
+            Some(path) => std::fs::read(path).ok(),
+            None => miniquad::window::picked_file_bytes(self.index),
+        }
+    }
 }
